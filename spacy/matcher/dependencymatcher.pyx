@@ -1,7 +1,6 @@
 # cython: infer_types=True
 import warnings
 from collections import defaultdict
-from itertools import product
 from typing import List
 
 from ..tokens.doc cimport Doc
@@ -26,6 +25,7 @@ cdef class DependencyMatcher:
     cdef public object _root
     cdef public object _callbacks
     cdef public object _tree
+    cdef public object _parents
     cdef public object _ops
 
     def __init__(self, vocab, *, validate=False):
@@ -61,6 +61,11 @@ cdef class DependencyMatcher:
         # a list of tuples: ('REL_OP', 'LEFT_ID')
         # e.g. {'key': [{2: [('<', 'left_id'), ...] ...}, ... ], ...}
         self._tree = defaultdict(list)
+
+        # Associates each key to a list of parent lists, where each list maps
+        # each node position to (parent_idx, relop) or None for the root node.
+        # Validation ensures every node's parent precedes it in the pattern.
+        self._parents = defaultdict(list)
 
         # Associates each key to its on_match callback
         # e.g. {'key': on_match_callback, ...}
@@ -226,10 +231,14 @@ cdef class DependencyMatcher:
         # List of indices to the root nodes
         root_list = []
 
+        # List of parent lookup tables for backtracking
+        parents_list = []
+
         # Group token id to create trees 
         for i, pattern in enumerate(patterns):
             tree = defaultdict(list)
             root = -1
+            parents = [None] * len(pattern)
 
             right_id_to_token = {}
             for j, token in enumerate(pattern):
@@ -237,19 +246,23 @@ cdef class DependencyMatcher:
 
             for j, token in enumerate(pattern):
                 if "REL_OP" in token:
+                    left_idx = right_id_to_token[token["LEFT_ID"]]
                     # Add tree branch
-                    tree[right_id_to_token[token["LEFT_ID"]]].append(
+                    tree[left_idx].append(
                         (token["REL_OP"], j),
                     )
+                    parents[j] = (left_idx, token["REL_OP"])
                 else:
                     # No 'REL_OP', this is the root
                     root = j
 
             tree_list.append(tree)
             root_list.append(root)
+            parents_list.append(parents)
 
         self._tree[key].extend(tree_list)
         self._root[key].extend(root_list)
+        self._parents[key].extend(parents_list)
 
     def has_key(self, key):
         """Check whether the matcher has a rule with a given key.
@@ -278,11 +291,12 @@ cdef class DependencyMatcher:
         self._raw_patterns.pop(key)
         self._tree.pop(key)
         self._root.pop(key)
+        self._parents.pop(key)
         for mklist in self._tokens_to_key.pop(key):
             for mkey in mklist:
                 self._matcher.remove(mkey)
 
-    def _get_keys_to_position_maps(self, doc):
+    def _get_keys_to_position_maps(self, Doc doc):
         """
         Processes the doc and groups all matches by their root and match id.
         Returns a dict mapping each (root, match id) pair to the list of
@@ -291,13 +305,21 @@ cdef class DependencyMatcher:
 
         e.g. keys_to_position_maps[root_index][match_id] = [...]
         """
+        cdef int root_idx, steps
+        cdef int doc_len = doc.length
         keys_to_position_maps = defaultdict(lambda: defaultdict(list))
         for match_id, start, end in self._matcher(doc):
             if start + 1 != end:
                 warnings.warn(Warnings.W110.format(tokens=[t.text for t in doc[start:end]], pattern=self._matcher.get(match_id)[1][0][0]))
-            token = doc[start]
-            root = ([token] + list(token.ancestors))[-1]
-            keys_to_position_maps[root.i][match_id].append(start)
+            # Walk the C token array directly instead of doc[start].ancestors:
+            # this runs once per token match across all rules, so allocating
+            # Python Token wrappers and ancestor lists here is a major bottleneck.
+            root_idx = start
+            steps = 0
+            while doc.c[root_idx].head != 0 and steps < doc_len:
+                root_idx += doc.c[root_idx].head
+                steps += 1
+            keys_to_position_maps[root_idx][match_id].append(start)
         return keys_to_position_maps
 
     def __call__(self, object doclike):
@@ -320,13 +342,12 @@ cdef class DependencyMatcher:
         cache = {}
 
         for key in self._patterns.keys():
-            for root, tree, tokens_to_key in zip(
-                self._root[key],
-                self._tree[key],
+            for parents, tokens_to_key in zip(
+                self._parents[key],
                 self._tokens_to_key[key],
             ):
                 for keys_to_position in keys_to_position_maps.values():
-                    for matched_tree in self._get_matches(cache, doc, tree, tokens_to_key, keys_to_position):
+                    for matched_tree in self._get_matches(cache, doc, parents, tokens_to_key, keys_to_position):
                         matched_key_trees.append((key, matched_tree))
 
         for i, (match_id, nodes) in enumerate(matched_key_trees):
@@ -336,44 +357,58 @@ cdef class DependencyMatcher:
 
         return matched_key_trees
 
-    def _get_matches(self, cache, doc, tree, tokens_to_key, keys_to_position):
-        cdef bint is_valid
+    def _get_matches(self, cache, doc, parents, tokens_to_key, keys_to_position):
+        """
+        Yields every assignment of token positions to the pattern's nodes that
+        satisfies all of the pattern's relations, in lexicographic order of
+        positions taken in pattern order.
 
-        all_positions = [keys_to_position[key] for key in tokens_to_key]
+        Rather than testing every combination of the positions matched by
+        each node, whose number grows polynomially with the size of the
+        dependency tree, nodes are assigned in pattern order by backtracking
+        search. Each node is only tried at positions related to its
+        already-assigned parent by the node's REL_OP.
+        """
+        cdef int n_nodes = len(tokens_to_key)
+        cdef int i = 0
 
-        # Generate all potential matches by computing the cartesian product of all
-        # position of the matched tokens
-        for candidate_match in product(*all_positions):
+        candidates = [keys_to_position.get(key) for key in tokens_to_key]
+        if not all(candidates):
+            return
 
-            # A potential match is a valid match if all relationships between the
-            # matched tokens are satisfied.
-            is_valid = True
-            for left_idx in range(len(candidate_match)):
-                is_valid = self._check_relationships(cache, doc, candidate_match, left_idx, tree)
+        # Sets of candidate positions for each node, created on first use
+        candidate_sets = [None] * n_nodes
+        # Positions to try for each node, given the nodes assigned before it
+        options = [None] * n_nodes
+        # Index of the next position in options to try for each node
+        offsets = [0] * n_nodes
+        match = [0] * n_nodes
 
-                if not is_valid:
-                    break
+        options[0] = candidates[0]
+        while i >= 0:
+            if offsets[i] == len(options[i]):
+                # All positions for this node have been tried; backtrack
+                i -= 1
+                continue
 
-            if is_valid:
-                yield list(candidate_match)
+            match[i] = options[i][offsets[i]]
+            offsets[i] += 1
 
-    def _check_relationships(self, cache, doc, candidate_match, left_idx, tree):
-        # Position of the left operand within the document
-        left_pos = candidate_match[left_idx]
+            if i == n_nodes - 1:
+                yield list(match)
+                continue
 
-        for relop, right_idx in tree[left_idx]:
-
-            # Position of the left operand within the document
-            right_pos = candidate_match[right_idx]
-
-            # List of valid right matches
-            valid_right_matches = self._resolve_node_operator(cache, doc, left_pos, relop)
-
-            # If the proposed right token is not within the valid ones, fail
-            if right_pos not in valid_right_matches:
-                return False
-
-        return True
+            i += 1
+            if candidate_sets[i] is None:
+                candidate_sets[i] = set(candidates[i])
+            node_candidates = candidate_sets[i]
+            left_idx, relop = parents[i]
+            related = self._resolve_node_operator(cache, doc, match[left_idx], relop)
+            # Candidate positions are in document order, so sorting the
+            # options yields matches in the same order as testing all
+            # combinations of candidates would
+            options[i] = sorted([pos for pos in related if pos in node_candidates])
+            offsets[i] = 0
 
     def _resolve_node_operator(self, cache, doc, node, operator): 
         """
